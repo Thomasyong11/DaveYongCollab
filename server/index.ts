@@ -1,89 +1,80 @@
 // server/index.ts
 import express, { type Request, type Response, type NextFunction } from "express";
+import path from "path";
+import { fileURLToPath } from "url";
 import { registerRoutes } from "./routes";
-import { setupVite, serveStatic, log } from "./vite";
+import { setupVite, serveStatic as serveStaticDev, log } from "./vite";
 
-// Treat anything not explicitly "development" as production.
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// env
 const nodeEnv = (process.env.NODE_ENV ?? "").toLowerCase();
 const isDev = nodeEnv === "development";
-log(`[express] env: NODE_ENV=${nodeEnv || "(unset)"} | isDev=${isDev}`);
+log(`[express] env=${nodeEnv || "(unset)"} isDev=${isDev}`);
 
 const app = express();
-
-// Body parsers
 app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
 
-// Lightweight API logger that captures res.json payloads (truncated)
+// tiny API log
 app.use((req, res, next) => {
   const start = Date.now();
-  const path = req.path;
-  let capturedJsonResponse: Record<string, any> | undefined;
+  let payload: unknown;
 
-  // Bind original to keep correct `this`
-  const originalResJson = res.json.bind(res);
-  (res as any).json = function (bodyJson: any, ...args: any[]) {
-    capturedJsonResponse = bodyJson;
-    return originalResJson(bodyJson, ...args);
+  const originalJson = res.json.bind(res);
+  (res as any).json = function (body: any, ...args: any[]) {
+    payload = body;
+    return originalJson(body, ...args);
   };
 
   res.on("finish", () => {
-    const duration = Date.now() - start;
-    if (path.startsWith("/api")) {
-      let line = `${req.method} ${path} ${res.statusCode} in ${duration}ms`;
-      if (capturedJsonResponse) {
-        try {
-          line += ` :: ${JSON.stringify(capturedJsonResponse)}`;
-        } catch {
-          /* ignore JSON stringify errors */
-        }
-      }
+    if (req.path.startsWith("/api")) {
+      const ms = Date.now() - start;
+      let line = `${req.method} ${req.path} ${res.statusCode} in ${ms}ms`;
+      try {
+        if (payload) line += ` :: ${JSON.stringify(payload)}`;
+      } catch {}
       if (line.length > 80) line = line.slice(0, 79) + "…";
       log(line);
     }
   });
-
   next();
 });
 
 (async () => {
-  // Your route registration should return an http.Server (or compatible)
   const server = await registerRoutes(app);
 
-  // Centralized error handler
+  // central error handler
   app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
     const status = err?.status || err?.statusCode || 500;
     const message = err?.message || "Internal Server Error";
-
-    if (isDev) {
-      // Full stack in dev
-      console.error("[ERROR]", err);
-    } else {
-      // Minimal in prod
-      console.error(`[ERROR] ${status}: ${message}`);
-    }
-
-    if (!res.headersSent) {
-      res.status(status).json({ message });
-    }
-    // Don't rethrow here; throwing after responding can crash the process.
+    if (isDev) console.error("[ERROR]", err);
+    else console.error(`[ERROR] ${status}: ${message}`);
+    if (!res.headersSent) res.status(status).json({ message });
   });
 
-  // Dev: attach Vite middleware after routes so it doesn't swallow API paths
   if (isDev) {
+    // Vite middleware in dev only
     await setupVite(app, server);
   } else {
-    // Prod: serve prebuilt client
-    serveStatic(app);
+    // ---- PRODUCTION STATIC SERVE ----
+    // This file runs from dist/server/index.mjs at runtime.
+    // Client build is at dist/public relative to repo root,
+    // which from here is ../public
+    const publicDir = path.resolve(__dirname, "../public");
+
+    // static assets
+    app.use(express.static(publicDir, { index: "index.html", fallthrough: true }));
+
+    // SPA fallback
+    app.get("*", (_req, res) => {
+      res.sendFile(path.join(publicDir, "index.html"));
+    });
   }
 
-  // Port: honor PORT from host; default to 5000
   const port = Number.parseInt(process.env.PORT ?? "5000", 10);
-
-  // Windows-safe listen (no reusePort)
-  server.listen(port, "0.0.0.0", () => {
-    log(`serving on port ${port}`);
-  });
+  server.listen(port, "0.0.0.0", () => log(`serving on port ${port}`));
 })().catch((e) => {
   console.error("[FATAL BOOT ERROR]", e);
   process.exit(1);
